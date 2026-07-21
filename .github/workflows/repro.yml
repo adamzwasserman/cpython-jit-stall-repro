@@ -51,10 +51,13 @@ jobs:
           set -euo pipefail
           readme=cpython/Tools/jit/README.md
           test -f "$readme" || { echo "::error::$readme not found"; exit 1; }
-          ver=$(grep -oiE 'LLVM[ -]+([0-9]+)' "$readme" | grep -oE '[0-9]+' | sort -rn | head -1)
+          # Target the requirement sentence specifically, e.g.
+          # "LLVM version 18 is required." Do NOT grab the highest number in
+          # the file (footnotes, URLs) -- that picked 21 when 18 was required.
+          ver=$(grep -oiE 'LLVM( version)? [0-9]+ is required' "$readme" | grep -oE '[0-9]+' | head -1)
           if [ -z "${ver:-}" ]; then
             echo "::error::could not determine required LLVM version from $readme"
-            sed -n '1,60p' "$readme"
+            grep -iE 'llvm' "$readme" | head -10
             exit 1
           fi
           echo "version=$ver" >> "$GITHUB_OUTPUT"
@@ -82,8 +85,15 @@ jobs:
           set -euo pipefail
           ./configure --enable-experimental-jit
           make -j4
-          ./python -VV
-          ./python -c "import sysconfig; a=sysconfig.get_config_var('CONFIG_ARGS') or ''; assert '--enable-experimental-jit' in a, a; print('JIT build confirmed')"
+          # macOS builds the interpreter as ./python.exe; on the
+          # case-insensitive macOS filesystem, ./python resolves to the
+          # Python/ SOURCE DIRECTORY (a prior version hit "is a directory").
+          # Linux builds ./python. Pick the right one and export it.
+          if [ -x ./python.exe ]; then PYBIN="$PWD/python.exe"; else PYBIN="$PWD/python"; fi
+          echo "PYBIN=$PYBIN" >> "$GITHUB_ENV"
+          echo "Using interpreter: $PYBIN"
+          "$PYBIN" -VV
+          "$PYBIN" -c "import sysconfig; a=sysconfig.get_config_var('CONFIG_ARGS') or ''; assert '--enable-experimental-jit' in a, a; print('JIT build confirmed')"
 
       # Pygments is pure Python. Unpack the wheel onto PYTHONPATH with the
       # runner's stock python so the freshly built interpreter never needs
@@ -102,7 +112,9 @@ jobs:
         shell: bash
         run: |
           set -uo pipefail
-          ./cpython/python repro/jit_repro.py | tee out.txt
+          # $PYBIN is the absolute path exported by the build step
+          # (cpython/python on Linux, cpython/python.exe on macOS).
+          "$PYBIN" repro/jit_repro.py | tee out.txt
           code=${PIPESTATUS[0]}
           echo "exit_code=$code" >> "$GITHUB_OUTPUT"
           case "$code" in
