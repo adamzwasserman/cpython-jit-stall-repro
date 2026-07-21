@@ -88,7 +88,11 @@ def main() -> int:
         results = [run_once(source, jit) for _ in range(REPEATS)]
         completed = sum(1 for ok, _ in results if ok)
         detail = ", ".join(d for _, d in results)
-        if jit == "1" and completed == 0 and source is TRIGGER:
+        # Any stall in the documented order with the JIT on is a reproduction.
+        # Do NOT require all REPEATS to stall: the JIT compiles the trace lazily,
+        # so an occasional first run finishes before the pathological recompile
+        # kicks in (observed 1/3 completing at ~0.1s while the rest stalled).
+        if jit == "1" and completed < REPEATS and source is TRIGGER:
             stalled_with_jit = True
         print(f"{label:<38} {jit:<11} {completed}/{REPEATS} completed  [{detail}]")
 

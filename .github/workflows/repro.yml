@@ -51,10 +51,12 @@ jobs:
           set -euo pipefail
           readme=cpython/Tools/jit/README.md
           test -f "$readme" || { echo "::error::$readme not found"; exit 1; }
-          # Target the requirement sentence specifically, e.g.
-          # "LLVM version 18 is required." Do NOT grab the highest number in
-          # the file (footnotes, URLs) -- that picked 21 when 18 was required.
-          ver=$(grep -oiE 'LLVM( version)? [0-9]+ is required' "$readme" | grep -oE '[0-9]+' | head -1)
+          # Target the version-statement sentence. Wording differs by ref:
+          #   v3.13.6: "LLVM version 18 is required."
+          #   main:    "LLVM version 21 is the officially supported version."
+          # Both share "LLVM version N is". Do NOT grab the file's highest
+          # number (footnotes, URLs) -- that picked 21 when 18 was required.
+          ver=$(grep -oiE 'LLVM version [0-9]+ is' "$readme" | grep -oE '[0-9]+' | head -1)
           if [ -z "${ver:-}" ]; then
             echo "::error::could not determine required LLVM version from $readme"
             grep -iE 'llvm' "$readme" | head -10
