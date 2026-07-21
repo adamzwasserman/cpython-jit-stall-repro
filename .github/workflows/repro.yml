@@ -1,0 +1,130 @@
+name: Reproduce JIT stall
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+
+jobs:
+  repro:
+    name: ${{ matrix.label }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: "3.13.6 / linux-x86_64"
+            os: ubuntu-latest
+            cpython_ref: v3.13.6
+          - label: "3.13.6 / macos-arm64"
+            os: macos-14
+            cpython_ref: v3.13.6
+          - label: "main / linux-x86_64"
+            os: ubuntu-latest
+            cpython_ref: main
+          - label: "main / macos-arm64"
+            os: macos-14
+            cpython_ref: main
+
+    steps:
+      - name: Check out this reproducer
+        uses: actions/checkout@v4
+        with:
+          path: repro
+
+      - name: Check out CPython (${{ matrix.cpython_ref }})
+        uses: actions/checkout@v4
+        with:
+          repository: python/cpython
+          ref: ${{ matrix.cpython_ref }}
+          path: cpython
+
+      # The JIT build requires a specific LLVM version. CPython pins it in
+      # Tools/jit/README.md -- read it from the checkout rather than hardcoding,
+      # so each matrix ref gets the version it actually wants. Fail loudly if
+      # the file stops advertising a version: a wrong LLVM silently misbuilds.
+      - name: Determine required LLVM version
+        id: llvm
+        shell: bash
+        run: |
+          set -euo pipefail
+          readme=cpython/Tools/jit/README.md
+          test -f "$readme" || { echo "::error::$readme not found"; exit 1; }
+          ver=$(grep -oiE 'LLVM[ -]+([0-9]+)' "$readme" | grep -oE '[0-9]+' | sort -rn | head -1)
+          if [ -z "${ver:-}" ]; then
+            echo "::error::could not determine required LLVM version from $readme"
+            sed -n '1,60p' "$readme"
+            exit 1
+          fi
+          echo "version=$ver" >> "$GITHUB_OUTPUT"
+          echo "Required LLVM: $ver"
+
+      - name: Install LLVM (linux)
+        if: runner.os == 'Linux'
+        run: |
+          set -euo pipefail
+          wget -q https://apt.llvm.org/llvm.sh
+          chmod +x llvm.sh
+          sudo ./llvm.sh ${{ steps.llvm.outputs.version }}
+          echo "/usr/lib/llvm-${{ steps.llvm.outputs.version }}/bin" >> "$GITHUB_PATH"
+
+      - name: Install LLVM (macos)
+        if: runner.os == 'macOS'
+        run: |
+          set -euo pipefail
+          brew install llvm@${{ steps.llvm.outputs.version }}
+          echo "$(brew --prefix llvm@${{ steps.llvm.outputs.version }})/bin" >> "$GITHUB_PATH"
+
+      - name: Build CPython with --enable-experimental-jit
+        working-directory: cpython
+        run: |
+          set -euo pipefail
+          ./configure --enable-experimental-jit
+          make -j4
+          ./python -VV
+          ./python -c "import sysconfig; a=sysconfig.get_config_var('CONFIG_ARGS') or ''; assert '--enable-experimental-jit' in a, a; print('JIT build confirmed')"
+
+      # Pygments is pure Python. Unpack the wheel onto PYTHONPATH with the
+      # runner's stock python so the freshly built interpreter never needs
+      # pip / ssl / network of its own.
+      - name: Stage pygments on PYTHONPATH
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -m pip download pygments --no-deps --dest wheels
+          mkdir -p site
+          unzip -qo wheels/*.whl -d site
+          echo "PYTHONPATH=$PWD/site" >> "$GITHUB_ENV"
+
+      - name: Run reproducer
+        id: run
+        shell: bash
+        run: |
+          set -uo pipefail
+          ./cpython/python repro/jit_repro.py | tee out.txt
+          code=${PIPESTATUS[0]}
+          echo "exit_code=$code" >> "$GITHUB_OUTPUT"
+          case "$code" in
+            1) verdict="🔴 REPRODUCED (stalls with JIT on)" ;;
+            0) verdict="🟢 not reproduced" ;;
+            2) verdict="⚠️ interpreter is not a JIT build - inconclusive" ;;
+            *) verdict="❓ unexpected exit $code" ;;
+          esac
+          {
+            echo "## ${{ matrix.label }}"
+            echo ""
+            echo "**$verdict**"
+            echo ""
+            echo '```'
+            cat out.txt
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+          # Never fail the job on a verdict -- "not reproduced" is a real result.
+          exit 0
+
+      - name: Upload output
+        uses: actions/upload-artifact@v4
+        with:
+          name: result-${{ matrix.os }}-${{ matrix.cpython_ref }}
+          path: out.txt
